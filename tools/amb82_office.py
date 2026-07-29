@@ -137,25 +137,51 @@ QLabel#armOff { color:#6f827c; font-weight:700; }
 
 
 def _local_subnets():
-    """本機各對外 IPv4 介面的 /24 前綴(去重、略過 loopback)。
+    """本機所有 IPv4 介面的 /24 前綴(去重、略過 loopback 與容器橋接)。
 
-    純 stdlib:UDP socket connect 不會真的送封包,只是讓 OS 選出口介面。
+    只靠「預設路由的出口位址」會漏網段:同一台機器常同時有有線 + Wi-Fi,
+    而 Wi-Fi 一張卡也可能掛多個 /24(板子偏偏在沒被選中的那個)。所以先取
+    預設路由那個(最可能),再列舉介面位址補齊。
     """
     prefixes = []
+
+    def add(ip):
+        if not ip or ip.startswith("127.") or ip.count(".") != 3:
+            return
+        pre = ip.rsplit(".", 1)[0]
+        if pre not in prefixes:
+            prefixes.append(pre)
+
+    # 1) 預設路由的出口位址 —— 排最前面,最可能是板子所在網段。
+    #    UDP connect 不會真的送封包,只是讓 OS 選出口介面。
     for probe in ("8.8.8.8", "192.168.1.1", "10.0.0.1"):
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             s.settimeout(0.2)
             s.connect((probe, 9))
-            ip = s.getsockname()[0]
+            add(s.getsockname()[0])
             s.close()
         except Exception:
             continue
-        if ip.startswith("127.") or ip.count(".") != 3:
-            continue
-        pre = ip.rsplit(".", 1)[0]
-        if pre not in prefixes:
-            prefixes.append(pre)
+
+    # 2) 列舉其餘介面位址(docker/bridge/veth 不會有板子,跳過以免白掃)
+    try:
+        if sys.platform.startswith("linux"):
+            out = subprocess.run(["ip", "-4", "-o", "addr", "show", "scope", "global"],
+                                 capture_output=True, text=True, timeout=3).stdout
+            for line in out.splitlines():
+                f = line.split()
+                if len(f) >= 4 and not f[1].startswith(("docker", "br-", "veth", "virbr")):
+                    add(f[3].split("/")[0])
+        else:
+            out = subprocess.run(["ifconfig"], capture_output=True, text=True, timeout=3).stdout
+            for line in out.splitlines():
+                f = line.split()
+                if len(f) >= 2 and f[0] == "inet":
+                    add(f[1])
+    except Exception:
+        pass       # 列舉失敗就只用預設路由那個網段,功能仍可用
+
     return prefixes
 
 
@@ -898,7 +924,8 @@ class MainWindow(QWidget):
             self.log("找不到本機對外 IPv4 介面", "err"); return
         targets = [f"{p}.{h}" for p in prefixes for h in range(1, 255)]
         self.btn_lan.setEnabled(False)
-        self.log(f"LAN 掃描 {'、'.join(p + '.0/24' for p in prefixes)} 的 :554（約 3 秒）…", "i")
+        self.log(f"LAN 掃描 {'、'.join(p + '.0/24' for p in prefixes)} 的 :554"
+                 f"（{len(targets)} 個位址,約 {max(2, len(targets) // 170)} 秒）…", "i")
 
         def work():
             hits = []
