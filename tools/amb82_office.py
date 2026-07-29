@@ -41,9 +41,10 @@ import json
 import socket
 import threading
 import queue
+from concurrent.futures import ThreadPoolExecutor
 
 try:
-    from PySide6.QtCore import Qt, QUrl, QTimer
+    from PySide6.QtCore import Qt, QUrl, QTimer, Signal
     from PySide6.QtWidgets import (
         QApplication, QWidget, QLabel, QLineEdit, QPushButton, QListWidget,
         QListWidgetItem, QVBoxLayout, QHBoxLayout, QGridLayout, QTextEdit,
@@ -135,6 +136,44 @@ QLabel#armOff { color:#6f827c; font-weight:700; }
 """
 
 
+def _local_subnets():
+    """本機各對外 IPv4 介面的 /24 前綴(去重、略過 loopback)。
+
+    純 stdlib:UDP socket connect 不會真的送封包,只是讓 OS 選出口介面。
+    """
+    prefixes = []
+    for probe in ("8.8.8.8", "192.168.1.1", "10.0.0.1"):
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.settimeout(0.2)
+            s.connect((probe, 9))
+            ip = s.getsockname()[0]
+            s.close()
+        except Exception:
+            continue
+        if ip.startswith("127.") or ip.count(".") != 3:
+            continue
+        pre = ip.rsplit(".", 1)[0]
+        if pre not in prefixes:
+            prefixes.append(pre)
+    return prefixes
+
+
+def _probe_rtsp(ip, port=554, timeout=0.35):
+    """對 <ip>:<port> 送 RTSP OPTIONS,那頭真的是 RTSP server 才回 True。
+
+    只看 TCP port 通不通會誤判(其他服務也可能占著同一個 port),
+    所以要求對方回一個 RTSP 回應行。
+    """
+    try:
+        with socket.create_connection((ip, port), timeout=timeout) as s:
+            s.settimeout(timeout)
+            s.sendall(f"OPTIONS rtsp://{ip}:{port}/ RTSP/1.0\r\nCSeq: 1\r\n\r\n".encode())
+            return b"RTSP/1.0" in s.recv(256)
+    except Exception:
+        return False
+
+
 class GuiCameraLink:
     """給 PresenceEngine 用的輕量 link 介面卡。
 
@@ -172,6 +211,11 @@ class GuiCameraLink:
 
 
 class MainWindow(QWidget):
+    # LAN 掃描在背景 thread 跑完後把 (hits, err) 送回 GUI thread。
+    # 不能用 QTimer.singleShot 回傳:那會把 timer 註冊在沒有事件循環的
+    # 掃描 thread 上,callback 永遠不會被執行(掃描看起來就像永遠跑不完)。
+    lan_scan_done = Signal(object, object)
+
     def __init__(self):
         super().__init__()
         self.setObjectName("root")
@@ -180,6 +224,8 @@ class MainWindow(QWidget):
         self.client = None
         self.devices = []
         self.ip = ""
+        self._url_edited = False   # 使用者手動改過 RTSP URL → 自動帶入不再覆寫
+        self.lan_scan_done.connect(self._lan_scan_done)
 
         # 臉部鎖定引擎(重用 daemon)。armed 預設 False = 僅監看不鎖。
         self.link = GuiCameraLink()
@@ -318,11 +364,18 @@ class MainWindow(QWidget):
         self._build_player()
 
         urow = QHBoxLayout()
-        self.lbl_url = QLabel("rtsp://—:554"); self.lbl_url.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        urow.addWidget(self.lbl_url, 1)
+        # URL 可直接編輯:板子已配網時不會有 BLE、也可能收不到廣播(跨網段),
+        # 這時得能自己填 IP。使用者一動過就不再被自動帶入覆寫。
+        self.ed_url = QLineEdit("rtsp://—:554")
+        self.ed_url.setPlaceholderText("rtsp://192.168.1.100:554")
+        self.ed_url.textEdited.connect(lambda _: setattr(self, "_url_edited", True))
+        urow.addWidget(self.ed_url, 1)
+        self.btn_lan = QPushButton("LAN 掃描"); self.btn_lan.setObjectName("alt")
+        self.btn_lan.setToolTip("掃同網段的 :554,不需 BLE 也不必等廣播")
+        self.btn_lan.clicked.connect(self.on_lan_scan)
         self.btn_play = QPushButton("▶ 內嵌播放"); self.btn_play.clicked.connect(self.on_play)
         self.btn_ffplay = QPushButton("ffplay"); self.btn_ffplay.setObjectName("alt"); self.btn_ffplay.clicked.connect(self.on_ffplay)
-        urow.addWidget(self.btn_play); urow.addWidget(self.btn_ffplay)
+        urow.addWidget(self.btn_lan); urow.addWidget(self.btn_play); urow.addWidget(self.btn_ffplay)
         rv.addLayout(urow)
         right.addWidget(rc, 3)
 
@@ -332,7 +385,8 @@ class MainWindow(QWidget):
         lv.addWidget(self.txt)
         right.addWidget(lc, 2)
 
-        self.log("就緒 — 鎖定預設關閉(僅監看)。按「掃描」找 Ameba_ 裝置", "ok")
+        self.log("就緒 — 鎖定預設關閉(僅監看)。未配網的板子按「掃描」走 BLE;"
+                 "已配網的板子按「LAN 掃描」或直接填 IP", "ok")
 
     def _build_facelock_card(self, parent_layout):
         """臉部鎖定控制台:主開關 + 參數 + 功能開關 + 即時狀態 + DISARM。"""
@@ -705,8 +759,14 @@ class MainWindow(QWidget):
             return
         self.ip = ip
         self.lbl_ip.setText(f"✓ {ip}  —  rtsp://{ip}:554")
-        self.lbl_url.setText(f"rtsp://{ip}:554")
+        self._autofill_url(ip)
         self.log(f"◀ IP {ip}", "rx")
+
+    def _autofill_url(self, ip):
+        """把學到的板子 IP 帶進 RTSP 欄位;使用者手動改過就不覆寫。"""
+        if self._url_edited:
+            return
+        self.ed_url.setText(f"rtsp://{ip}:554")
 
     # ---------- office presence (UDP 48555) ----------
     def _start_office_listener(self, port=48555):
@@ -764,7 +824,7 @@ class MainWindow(QWidget):
             # 自動帶入 RTSP。新功能只要照慣例在 :48555 廣播 dev:"amb82-*" 即可,GUI 不必再改。
             if not self.ip and item[1] and b"amb82" in item[2]:
                 self.ip = item[1]
-                self.lbl_url.setText(f"rtsp://{item[1]}:554")
+                self._autofill_url(item[1])
                 self.link.note_packet(item[1])
                 self.log(f"從廣播學到板子 IP {item[1]} → RTSP 可用", "ok")
             # 手勢事件逐筆即時分派(不像在席事件只取最後一筆,避免連續手勢被吃掉)
@@ -795,7 +855,7 @@ class MainWindow(QWidget):
                 # 學到攝影機 IP → 自動帶入 RTSP url(BLE IP 優先)
                 if ip and not self.ip:
                     self.ip = ip
-                    self.lbl_url.setText(f"rtsp://{ip}:554")
+                    self._autofill_url(ip)
                 # 更新 link 存活時間 + IP,並把事件餵給引擎
                 self.link.note_packet(ip)
                 self.engine.feed({
@@ -820,7 +880,54 @@ class MainWindow(QWidget):
 
     # ---------- RTSP ----------
     def _url(self):
-        return self.lbl_url.text().strip()
+        """取 RTSP URL。只填 IP(或 IP:port)也接受,自動補成完整 rtsp:// 位址。"""
+        u = self.ed_url.text().strip()
+        if u and "—" not in u and "://" not in u:
+            u = f"rtsp://{u}" if ":" in u else f"rtsp://{u}:554"
+        return u
+
+    def on_lan_scan(self):
+        """在同網段找板子:掃 /24 的 :554。
+
+        板子配網完成後不開 BLE(韌體只在 flash 沒 Wi-Fi 時廣播 Ameba_*),
+        而在席事件是 UDP 廣播、跨網段收不到 —— 這時「掃描」按鈕找不到任何
+        東西也是正常的。這顆按鈕走網路層,是那種情況下唯一能主動找到板子的路。
+        """
+        prefixes = _local_subnets()
+        if not prefixes:
+            self.log("找不到本機對外 IPv4 介面", "err"); return
+        targets = [f"{p}.{h}" for p in prefixes for h in range(1, 255)]
+        self.btn_lan.setEnabled(False)
+        self.log(f"LAN 掃描 {'、'.join(p + '.0/24' for p in prefixes)} 的 :554（約 3 秒）…", "i")
+
+        def work():
+            hits = []
+            try:
+                with ThreadPoolExecutor(max_workers=64) as ex:
+                    for ip, ok in zip(targets, ex.map(_probe_rtsp, targets)):
+                        if ok:
+                            hits.append(ip)
+            except Exception as e:
+                self.lan_scan_done.emit(None, str(e))
+                return
+            self.lan_scan_done.emit(hits, None)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _lan_scan_done(self, hits, err):
+        self.btn_lan.setEnabled(True)
+        if err is not None:
+            self.log(f"LAN 掃描失敗:{err}", "err"); return
+        if not hits:
+            self.log("同網段沒有裝置回應 RTSP —— 板子與這台電腦是否在同一網段？"
+                     "(板子 IP 可在 serial log 的 'Interface 0 IP address' 看到)", "warn")
+            return
+        self.log(f"找到 RTSP 裝置:{'、'.join(hits)}", "ok")
+        if self._url_edited:
+            return
+        self.ip = hits[0]
+        self.ed_url.setText(f"rtsp://{hits[0]}:554")
+        if len(hits) > 1:
+            self.log(f"帶入第一台 {hits[0]};其他要看就自己改 URL", "i")
 
     def _build_player(self):
         """建立(或重建)一顆乾淨的 QMediaPlayer。
@@ -842,7 +949,7 @@ class MainWindow(QWidget):
     def on_play(self):
         url = self._url()
         if "—" in url:
-            self.log("還沒有 IP(配網成功後會自動帶入,或手動改 rtsp URL)", "warn"); return
+            self.log("還沒有 IP —— 按「LAN 掃描」找板子,或直接在欄位填 IP", "warn"); return
         self.log(f"內嵌播放 {url}", "i")
         self._build_player()                 # 換新的一顆,清掉斷線殘留的 demuxer 狀態
         self.player.setSource(QUrl(url))
@@ -851,7 +958,7 @@ class MainWindow(QWidget):
     def on_ffplay(self):
         url = self._url()
         if "—" in url:
-            self.log("還沒有 IP", "warn"); return
+            self.log("還沒有 IP —— 按「LAN 掃描」找板子,或直接在欄位填 IP", "warn"); return
         exe = shutil.which("ffplay")
         if not exe:
             self.log("找不到 ffplay(brew install ffmpeg)", "err"); return

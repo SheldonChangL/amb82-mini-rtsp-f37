@@ -90,6 +90,23 @@ python3 tools/amb82_office.py
 
 > 它與 `office_daemon.py` 共用同一套 PresenceEngine(冪等鎖、不會鎖死)。要無 GUI 常駐(Ubuntu server / 開機自動)才用 `office_daemon.py`。
 
+#### 怎麼找到板子(三條路,別只按「掃描」)
+
+「掃描」按鈕走 **BLE**,而韌體**只在 flash 沒存 Wi-Fi 時才廣播 `Ameba_AMB82`**(見 `video_example_media_framework.c`)。板子一旦配網成功就直接進 RTSP、不開 BLE ——
+此時按「掃描」找不到任何裝置**是正常的**,不是壞掉。三條路依情境選:
+
+| 板子狀態 | 怎麼找 |
+|---|---|
+| 還沒配網 | 按 **掃描** → 選 `Ameba_AMB82` → 連線 → 送 SSID/密碼 |
+| 已配網、與電腦**同網段** | 什麼都不用做:UDP 廣播(:48555)會自動把板子 IP 帶進 RTSP 欄位 |
+| 已配網、但**跨網段**或還沒收到廣播 | 按 **LAN 掃描**(掃本機 /24 的 :554),或直接在欄位填 IP |
+
+RTSP 欄位可以直接編輯,填 `192.168.1.100` 這種純 IP 也會自動補成 `rtsp://192.168.1.100:554`。手動改過之後,自動帶入就不再覆寫你填的值。
+
+> UDP 廣播不跨網段(255.255.255.255)。在席監看 / 臉部鎖定要能運作,**電腦必須與板子同網段**;跨網段時 LAN 掃描也找不到,只能手填 IP 看 RTSP,在席事件收不到。板子實際 IP 看 serial log 的 `Interface 0 IP address`。
+>
+> 要換 Wi-Fi 就在 serial console 打 `QRCLR`:清掉 flash 裡的 Wi-Fi 並重開,板子才會重新廣播 `Ameba_AMB82`。
+
 ### 純監看測試（GUI,舊版）
 
 `tools/ble_wifi_tester.py`（PySide6 GUI）已內建 **Office 在場事件** 卡片：即時顯示 UDP 廣播的 `臉數/已辨識/陌生` + 狀態，並自動從廣播學到板子 IP 帶進 RTSP URL —— 搭配內建 RTSP 預覽，可同時看臉框(綠=已辨識/紅=unknown)與辨識結果，最適合一邊註冊臉一邊驗證。
